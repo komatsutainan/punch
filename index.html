@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>外勤打卡</title>
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<style>
+  :root { --ink:#18302a; --muted:#5d6f69; --line:#d5dfdb; --bg:#f3f7f5; --main:#08704a; --warn:#9a4b00; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,"PingFang TC","Noto Sans TC",sans-serif; }
+  main { max-width:440px; margin:0 auto; padding:24px 16px 40px; }
+  h1 { font-size:22px; margin:0; } h2 { font-size:17px; margin:28px 0 8px; }
+  p { margin:4px 0; } .muted { color:var(--muted); font-size:14px; }
+  label { display:block; margin:14px 0 4px; font-weight:600; }
+  input,select { width:100%; min-height:48px; padding:10px 12px; font:inherit; color:inherit; background:#fff; border:1px solid #899b95; border-radius:8px; }
+  button { width:100%; min-height:52px; font:inherit; font-weight:700; border-radius:8px; border:1px solid var(--main); background:#fff; color:var(--main); cursor:pointer; }
+  button.primary { background:var(--main); color:#fff; }
+  button:disabled { opacity:.5; }
+  :focus-visible { outline:3px solid #6bb99a; outline-offset:2px; }
+  .pair { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:10px 0; }
+  .pair button { min-height:72px; font-size:19px; }
+  form button { margin-top:16px; }
+  #msg { margin:16px 0; padding:12px; border-radius:8px; background:#dcefe6; }
+  #msg.error { background:#fde7df; color:#7c2410; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { display:flex; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
+  li time { font-variant-numeric:tabular-nums; font-weight:700; }
+  li span { overflow-wrap:anywhere; min-width:0; }
+  .flag { color:var(--warn); }
+  details { margin-top:28px; } summary { font-weight:600; padding:10px 0; cursor:pointer; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">外勤打卡</h1>
+  <p id="date" class="muted"></p>
+  <div id="msg" role="status">載入中…</div>
+
+  <form id="bindForm" hidden>
+    <p>第一次使用，請輸入管理員提供的資料。</p>
+    <label for="employeeId">員編</label>
+    <input id="employeeId" required maxlength="30" autocomplete="off">
+    <label for="code">綁定碼</label>
+    <input id="code" required maxlength="20" autocomplete="off" autocapitalize="characters">
+    <p class="muted">本系統會在你按下打卡時，記錄你的 LINE 使用者識別碼、時間與所在位置，供出勤管理使用，不會持續追蹤位置。</p>
+    <button class="primary">同意並綁定</button>
+  </form>
+
+  <section id="home" hidden>
+    <label for="place">客戶 / 地點</label>
+    <input id="place" maxlength="100" placeholder="外勤簽到必填">
+    <div class="pair">
+      <button class="primary" data-punch="上班">上班</button>
+      <button class="primary" data-punch="下班">下班</button>
+    </div>
+    <button data-punch="外勤簽到">外勤簽到</button>
+    <p class="muted">只有按下打卡時才會取得位置。</p>
+
+    <h2>今天的紀錄</h2>
+    <ul id="logs"></ul>
+
+    <details>
+      <summary>忘記打卡？申請補打卡</summary>
+      <form id="fixForm">
+        <label for="fixType">類型</label>
+        <select id="fixType"><option>上班</option><option>下班</option><option>外勤簽到</option></select>
+        <label for="fixTime">補打時間</label>
+        <input id="fixTime" type="datetime-local" required>
+        <label for="reason">原因</label>
+        <input id="reason" required maxlength="200">
+        <button>送出申請</button>
+      </form>
+    </details>
+  </section>
+</main>
+
+<script>
+// ★ 必填這兩項
+const LIFF_ID = '請填入LIFF_ID';
+const API_URL = 'https://script.google.com/macros/s/AKfycbwMCBYGvKr-vcVgb8qBbZezmqbE41GVcI4tq69dbpWiXnpWWtpoSIGDd7UMAE1dOnQT/exec';
+
+const $ = id => document.getElementById(id);
+
+function show(text, isError) {
+  $('msg').hidden = !text;
+  $('msg').textContent = text || '';
+  $('msg').className = isError ? 'error' : '';
+}
+
+async function api(action, data) {
+  // 用 text/plain 傳送，避免 Apps Script 不支援的 CORS 預檢
+  const res = await fetch(API_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ ...data, action, accessToken: liff.getAccessToken() }),
+  });
+  const out = await res.json();
+  if (!out.ok) throw new Error(out.error);
+  return out;
+}
+
+function getLocation() {
+  return new Promise(resolve => {
+    if (!navigator.geolocation) return resolve(null);
+    navigator.geolocation.getCurrentPosition(
+      p => resolve({ lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy }),
+      () => resolve(null),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  });
+}
+
+async function run(text, fn) {
+  const buttons = document.querySelectorAll('button');
+  buttons.forEach(b => b.disabled = true);
+  show(text);
+  try { await fn(); }
+  catch (e) { show(e instanceof TypeError ? '連線失敗，請先查看今天的紀錄再重試' : e.message, true); }
+  finally { buttons.forEach(b => b.disabled = false); }
+}
+
+function render(state) {
+  $('bindForm').hidden = state.bound;
+  $('home').hidden = !state.bound;
+  if (!state.bound) return;
+  $('title').textContent = state.name + '，你好';
+  renderLogs(state.today);
+}
+
+function renderLogs(logs) {
+  $('logs').replaceChildren(...(logs.length ? logs.map(l => {
+    const li = document.createElement('li');
+    const t = document.createElement('time');
+    t.textContent = l.time;
+    const s = document.createElement('span');
+    s.textContent = l.type + (l.place ? '・' + l.place : '');
+    li.append(t, s);
+    if (l.flags) {
+      const f = document.createElement('span');
+      f.className = 'flag';
+      f.textContent = l.flags;
+      li.append(f);
+    }
+    return li;
+  }) : [Object.assign(document.createElement('li'), { textContent: '還沒有打卡' })]));
+}
+
+$('bindForm').addEventListener('submit', e => {
+  e.preventDefault();
+  run('綁定中…', async () => {
+    render(await api('bind', { employeeId: $('employeeId').value, code: $('code').value }));
+    show('綁定完成，可以開始打卡');
+  });
+});
+
+document.querySelectorAll('[data-punch]').forEach(btn => btn.addEventListener('click', () => {
+  const type = btn.dataset.punch, place = $('place').value.trim();
+  if (type === '外勤簽到' && !place) { show('請填寫客戶或地點', true); $('place').focus(); return; }
+  run('取得位置並打卡中…', async () => {
+    const out = await api('punch', { type, place, location: await getLocation() });
+    renderLogs(out.today);
+    $('place').value = '';
+    show(`${out.time} ${type}打卡成功` + (out.flags ? `（${out.flags}，請確認手機定位已開啟）` : ''));
+  });
+}));
+
+$('fixForm').addEventListener('submit', e => {
+  e.preventDefault();
+  run('送出中…', async () => {
+    const out = await api('correction', { type: $('fixType').value, time: $('fixTime').value, reason: $('reason').value });
+    e.target.reset();
+    show(out.message);
+  });
+});
+
+(async () => {
+  $('date').textContent = new Intl.DateTimeFormat('zh-TW', { dateStyle: 'full', timeZone: 'Asia/Taipei' }).format(new Date());
+  try {
+    await liff.init({ liffId: LIFF_ID });
+    if (!liff.isLoggedIn()) { liff.login(); return; }
+    render(await api('status'));
+    show('');
+  } catch (e) {
+    show('無法載入：' + e.message, true);
+  }
+})();
+</script>
+</body>
+</html>
